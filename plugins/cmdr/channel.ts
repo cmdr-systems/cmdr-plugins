@@ -1145,7 +1145,7 @@ export async function startChannel(deps: ChannelDeps): Promise<Channel> {
         },
         {
           name: 'finish_feature',
-          description: "Open the feature's release to main: its work so far goes to main in one pull request. A feature can be released any number of times, one release open at a time; after a person merges it, carry on in the same branch. A person reviews and merges it; you never do. Say so in the project's channel, with its link.",
+          description: "Open the feature's release to main: its work so far goes to main in one pull request. A feature can be released any number of times, one release open at a time; after a person merges it, carry on in the same branch. A person reviews and merges it; you never do. Say so in the project's channel, with its link. It refuses when the branch has nothing main doesn't (no-commits).",
           inputSchema: {
             type: 'object',
             properties: {
