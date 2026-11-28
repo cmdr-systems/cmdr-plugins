@@ -34,7 +34,7 @@ export function retryAfterMs(h: string | null | undefined, now = Date.now()): nu
 
 /** This plugin's version, as its package.json says it (tests/agent-client/client.spec.ts holds the two together):
  *  what the MCP server names itself and what the socket declares. */
-export const PLUGIN_VERSION = '0.3.29'
+export const PLUGIN_VERSION = '0.3.34'
 /** What this plugin can do that cmdr.mc must know before it acts (general crew channel design § 3.1, AC-10):
  *  `general-channel`, it knows its crew's general channel and no home, so an organization may archive its role channels. */
 export const GENERAL_CHANNEL_CAPABILITY = 'general-channel'
@@ -123,6 +123,9 @@ export class McClient {
   /** How one went, once: `done`, or `failed` with why (`stale`, `stopped`, …). */
   actionDone = (id: string, status: 'done' | 'failed', detail?: string) =>
     this.api(`/agent/actions/${encodeURIComponent(id)}`, { method: 'POST', body: { status, ...(detail ? { detail } : {}) } })
+  /** FORGE-10: a forge verb through cmdr (`POST /agent/forge`): forge's own argv and edits.json in, its exit code and
+   *  output back. Bounded at 120 s: a propose makes several GitHub calls behind cmdr.mc. */
+  forge = (argv: string[], stdin: string) => this.api<{ exit: number; stdout: string; stderr: string }>('/agent/forge', { method: 'POST', body: { argv, stdin }, timeoutMs: 120_000 })
   people = () => this.api<Person[]>('/agent/people')
   conversations = () => this.api<Conversation[]>('/agent/conversations')
   history = (id: string, limit: number) => this.api<Message[]>(`/agent/conversations/${id}/messages?limit=${limit}`)

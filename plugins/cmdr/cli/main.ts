@@ -50,6 +50,8 @@ export const USAGE = `usage: cmdr-agent <verb> [args]
                                        push each round, push and release on a clean stop; prints counts only.
                                        A box agent's machine is its box (/etc/cmdr-crew/box.json, or --box-file),
                                        anyone else's ~/.cmdr/machine.json (or --machine-file)
+  forge <verb> [args] [< edits.json]   forge through cmdr (a local agent): forge's own verbs, arguments and answers;
+                                       --from-worktree (propose, update) builds edits.json from your working tree
   launch install|run|status|stop|start|uninstall …
                                        the session launcher: a login service that keeps one session of yours
                                        running, until you stop it (cmdr-agent launch --help)
@@ -60,7 +62,7 @@ A refusal is one line on stderr, "refused: <reason>", and exit 1.`
 /** `cmdr-agent home push`'s exit when the home moved under another machine: restart the agent (design 0.1.17, H-23). */
 export const HOME_MOVED_EXIT = 3
 
-export const VERBS = ['me', 'conversations', 'history', 'reply', 'react', 'search', 'tasks', 'task', 'offers', 'respond', 'waiting', 'link', 'unlink', 'listen', 'sessions', 'home', 'launch'] as const
+export const VERBS = ['me', 'conversations', 'history', 'reply', 'react', 'search', 'tasks', 'task', 'offers', 'respond', 'waiting', 'link', 'unlink', 'listen', 'sessions', 'home', 'launch', 'forge'] as const
 export type Verb = (typeof VERBS)[number]
 
 /** The socket the listen verb needs: socket.io's, or a test's. */
@@ -72,6 +74,9 @@ export type CliDeps = {
   err: (line: string) => void
   fetch?: typeof fetch
   socketOf?: (client: McClient) => ListenSocket
+  /** forge (FORGE-10): edits.json from stdin, and `git` in the worktree (`--from-worktree`); tests pass both. */
+  stdin?: () => Promise<string>
+  git?: import('./forge.js').Git
   /** listen ends when this aborts (SIGINT/SIGTERM in main). */
   stop?: AbortSignal
   /** The retry's wait; tests pass a fast one. */
@@ -248,7 +253,22 @@ export async function run(argv: string[], deps: CliDeps): Promise<number> {
         return f()
       }
     }
-    await verbs[verb as Exclude<Verb, 'launch'>](rest, { client, deps, retrying, event })
+    // forge (FORGE-10): forge's own exit code, not this CLI's (a refusal there is forge's answer, printed as forge prints it).
+    if (verb === 'forge') {
+      const { forgeCli } = await import('./forge.js')
+      return forgeCli(rest, {
+        client,
+        out: deps.out,
+        err: deps.err,
+        stdin: deps.stdin ?? (async () => (process.stdin.isTTY ? '' : await new Response(process.stdin as unknown as ReadableStream).text())),
+        git: deps.git ?? (async (args) => {
+          const p = Bun.spawn(['git', ...args], { stdout: 'pipe', stderr: 'ignore', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })
+          return { code: await p.exited, stdout: await new Response(p.stdout).text() }
+        }),
+        cwd: process.cwd(),
+      })
+    }
+    await verbs[verb as Exclude<Verb, 'launch' | 'forge'>](rest, { client, deps, retrying, event })
     return 0
   } catch (e) {
     // `home push` meeting a moved home (design 0.1.17): its own exit code, which the box's push timer acts on.
@@ -277,7 +297,7 @@ const meOf = async (ctx: Ctx): Promise<Me> => {
   return typeof mode === 'string' ? me : refuse(mode.refused)
 }
 
-const verbs: Record<Exclude<Verb, 'launch'>, (a: string[], ctx: Ctx) => Promise<void>> = {
+const verbs: Record<Exclude<Verb, 'launch' | 'forge'>, (a: string[], ctx: Ctx) => Promise<void>> = {
   async me(_a, ctx) {
     ctx.deps.out(JSON.stringify(await meOf(ctx), null, 2))
   },
