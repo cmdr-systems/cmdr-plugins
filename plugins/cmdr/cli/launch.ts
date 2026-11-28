@@ -812,6 +812,27 @@ async function answerPrompts(deps: LaunchDeps, config: LaunchConfig, name: strin
 /** Whether `/agent/me` lists a live session: any entry in its `sessions` (design § 3.3 step 2). */
 type MeSessions = { sessions?: unknown[] }
 
+/** How long after our own session ended a session still listed may be ours: cmdr.mc seeing its socket close. */
+export const OWN_END_GRACE_MS = 60_000
+
+/** Whether `/agent/me` lists a live session that isn't one of ours (LOCAL-AGENTS-56 AC-8). A session that connected
+ *  during our own last session's life (`lastStartAt` ≤ `since` ≤ `lastEndAt`), within OWN_END_GRACE_MS of its end, is
+ *  ours, still listed for the moments cmdr.mc takes to see its socket close: it holds no fresh start back. Before this,
+ *  the unit's restart (`launch restart`, the desktop's Restart) waited a whole tick on it (`skipped reason=live`,
+ *  2026-11-28 15:33:47 → 15:34:18). Anything else is someone else's, live as before: one that connected before ours
+ *  started (a session that ran beside ours: a hand-started `claude`, another machine; Ylis's F-1), after ours ended,
+ *  with no `since`, or listed longer than the grace after our end. Pure. */
+export function anotherLive(sessions: unknown, own: { lastStartAt: string | null; lastEndAt: string | null }, now: number): boolean {
+  if (!Array.isArray(sessions)) return false
+  const started = own.lastStartAt ? Date.parse(own.lastStartAt) : NaN
+  const ended = own.lastEndAt ? Date.parse(own.lastEndAt) : NaN
+  const recent = Number.isFinite(started) && Number.isFinite(ended) && started <= ended && now - ended <= OWN_END_GRACE_MS
+  return sessions.some((x) => {
+    const since = Date.parse(String((x as { since?: unknown } | null)?.since ?? ''))
+    return !(recent && Number.isFinite(since) && since >= started && since <= ended)
+  })
+}
+
 async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
   const home = homeOf(deps, o.opt.home)
   const { dir, key, config } = installed(home)
@@ -1084,7 +1105,7 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
           sinceMe = 1 // asked now: a session it starts is next polled HANDLE_POLL_TICKS ticks on
           try {
             const me = (await retrying(deps, () => client.me())) as unknown as MeSessions
-            otherLive = !endedForRestart && Array.isArray(me.sessions) && me.sessions.length > 0
+            otherLive = !endedForRestart && anotherLive(me.sessions, readStateFile(dir), now())
           } catch (e) {
             const code = statusOf(e)
             if (code !== 401 && code !== 403) throw e
@@ -1199,8 +1220,11 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
     await lane
     // Leaving for an update: the session stays up for the new daemon to adopt (step 1); the unit restarts on 75.
     if (updated) return EXIT_UPDATED
-    // The session dies with its supervisor (design § 3.3, AC-27), and the home is pushed and let go (§ 3.4).
+    // The session dies with its supervisor (design § 3.3, AC-27), and the home is pushed and let go (§ 3.4). Its end is
+    // recorded (an end asked for: no ladder moves), so the next daemon knows a listing from before it is ours (AC-8).
+    const hadSession = await hasSession(deps, config.tmux, name)
     await deps.run([...tmuxOn(config.tmux), 'kill-session', '-t', `=${name}`], TMUX_TIMEOUT_MS)
+    if (hadSession) save(ended(readStateFile(dir), now(), 'stopped'))
     await letGo()
     event('launcher.stopped')
     return 0
@@ -1284,6 +1308,18 @@ async function stop(o: Opts, deps: LaunchDeps) {
  *  is not a crash). Refused, changing nothing: `stopped` while the stopped mark is set (`launch start` resumes), and
  *  `launcher-not-installed` with no unit. `--source desktop` when the desktop app runs it; `cli` otherwise. */
 export const RESTART_SOURCES = ['cli', 'desktop', 'app'] as const
+/** `POST /agent/restarts` (LOCAL-AGENTS-56 AC-5): a restart this machine does on its own, said to cmdr.mc. `app` is
+ *  cmdr.mc's own queued restart, already known there: nothing to say. Never throws. */
+async function reportRestart(home: string, config: LaunchConfig, source: (typeof RESTART_SOURCES)[number], deps: LaunchDeps): Promise<void> {
+  if (source === 'app') return
+  try {
+    const key = readText(join(home, LAUNCHER, KEY_FILE))?.trim()
+    if (!key) return
+    await McClient.create({ apiUrl: config.apiUrl, key, timeoutMs: CLI_TIMEOUT_MS, fetch: deps.fetch }).restarting(source)
+  } catch {
+    // An older cmdr.mc, or unreachable: the restart goes ahead, the agent reads offline meanwhile as before.
+  }
+}
 async function restart(o: Opts, deps: LaunchDeps) {
   if (o.pos.length) refuse('usage', 'launch restart [--home <dir>]')
   const source = o.opt.source ?? 'cli'
@@ -1296,6 +1332,9 @@ async function restart(o: Opts, deps: LaunchDeps) {
   const unit = unitOf(deps, home)
   if (!unit) refuse('launcher-not-installed', `no login service for ${home}: set the agent up on this machine again`)
   const before = liveHolder(home, deps)
+  // cmdr.mc is told first (LOCAL-AGENTS-56 AC-5), so the agent reads Restarting… and Doc's card says so, not "not
+  // connected". Best effort: an older cmdr.mc (404) or none reachable never holds the restart up.
+  await reportRestart(home, config!, source as 'desktop' | 'cli' | 'app', deps)
   const cmd = deps.platform === 'darwin' ? ['launchctl', 'kickstart', '-k', `gui/${deps.uid}/${unit!.label}`] : ['systemctl', '--user', 'restart', `${unit!.label}.service`]
   const p = await deps.run(cmd, SERVICE_TIMEOUT_MS)
   if (p.code !== 0) refuse('service-failed', firstLine(p))
