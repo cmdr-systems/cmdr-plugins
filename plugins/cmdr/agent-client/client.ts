@@ -34,7 +34,7 @@ export function retryAfterMs(h: string | null | undefined, now = Date.now()): nu
 
 /** This plugin's version, as its package.json says it (tests/agent-client/client.spec.ts holds the two together):
  *  what the MCP server names itself and what the socket declares. */
-export const PLUGIN_VERSION = '0.3.36'
+export const PLUGIN_VERSION = '0.3.37'
 /** What this plugin can do that cmdr.mc must know before it acts (general crew channel design § 3.1, AC-10):
  *  `general-channel`, it knows its crew's general channel and no home, so an organization may archive its role channels. */
 export const GENERAL_CHANNEL_CAPABILITY = 'general-channel'
@@ -129,6 +129,9 @@ export class McClient {
   /** A restart this machine does on its own (the desktop app's Restart, `launch restart`), said to cmdr.mc so the agent
    *  reads Restarting… until it is back (LOCAL-AGENTS-56 AC-5). An older cmdr.mc answers 404; callers never let it fail. */
   restarting = (source: 'desktop' | 'cli') => this.api<{ id: string }>('/agent/restarts', { method: 'POST', body: { source } })
+  /** A read-only GitHub token for one granted repository (FORGE-5 design § 3.1): for `cmdr-agent git-credential` alone,
+   *  printed for one git operation and never kept. */
+  readToken = (repo: string) => this.api<{ token: string; expiresAt: string }>('/agent/github/read-token', { method: 'POST', body: { repo } })
   people = () => this.api<Person[]>('/agent/people')
   conversations = () => this.api<Conversation[]>('/agent/conversations')
   history = (id: string, limit: number) => this.api<Message[]>(`/agent/conversations/${id}/messages?limit=${limit}`)

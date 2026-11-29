@@ -8,7 +8,7 @@
 // or a 5xx tries once more after 1 s (specifications § Error taxonomy). A refusal is one line on stderr,
 // `refused: <reason>[: <detail>]`, cmdr.mc's own refusal carried verbatim under `server-refused`; the exit is 1, and 0
 // only on success. When CMDR_STATE_DIR is set, each refusal and each link change is a line in its events.log (no message
-// text). No verb touches a repository.
+// text). No verb touches a repository; git-credential only hands git a read-only token for one (FORGE-10).
 //
 // What it shows from someone outside the crew's people is withheld, as the plugin's read_history withholds it:
 // admission is agent-client's Hearing, the same code the plugin hears with.
@@ -52,6 +52,10 @@ export const USAGE = `usage: cmdr-agent <verb> [args]
                                        anyone else's ~/.cmdr/machine.json (or --machine-file)
   forge <verb> [args] [< edits.json]   forge through cmdr (a local agent): forge's own verbs, arguments and answers;
                                        --from-worktree (propose, update) builds edits.json from your working tree
+  git-credential get|store|erase      git's credential helper for https://github.com (read-only, per operation;
+                                       nothing stored): install with
+                                       git config credential.https://github.com.helper '!cmdr-agent git-credential'
+                                       git config credential.https://github.com.useHttpPath true
   launch install|run|status|stop|start|uninstall …
                                        the session launcher: a login service that keeps one session of yours
                                        running, until you stop it (cmdr-agent launch --help)
@@ -74,7 +78,8 @@ export type CliDeps = {
   err: (line: string) => void
   fetch?: typeof fetch
   socketOf?: (client: McClient) => ListenSocket
-  /** forge (FORGE-10): edits.json from stdin, and `git` in the worktree (`--from-worktree`); tests pass both. */
+  /** The process's stdin, read whole: forge's edits.json and git-credential's description from git (FORGE-10); and
+   *  `git` in the worktree (`--from-worktree`). The process's own by default; tests pass both. */
   stdin?: () => Promise<string>
   git?: import('./forge.js').Git
   /** listen ends when this aborts (SIGINT/SIGTERM in main). */
@@ -227,6 +232,23 @@ export async function run(argv: string[], deps: CliDeps): Promise<number> {
   }
   const event = eventOf(deps.env)
   try {
+    // git's credential helper (FORGE-10 slice 1): git's protocol, not a verb's. It never refuses and never fails: it
+    // prints a token or nothing, so git falls through as its protocol expects (a missing key included).
+    if (verb === 'git-credential') {
+      const { gitCredential } = await import('./git-credential.js')
+      let ask: ((repo: string) => Promise<{ token: string; expiresAt: string }>) | null = null
+      try {
+        const c = McClient.create({ apiUrl: deps.env.CMDR_API_URL ?? '', key: deps.env.CMDR_AGENT_KEY ?? '', timeoutMs: CLI_TIMEOUT_MS, fetch: deps.fetch })
+        ask = (repo) => c.readToken(repo)
+      } catch {
+        ask = null
+      }
+      const input = await (deps.stdin ?? (() => new Response(Bun.stdin.stream()).text()))().catch(() => '')
+      const lines = await gitCredential(rest[0], input, ask)
+      event(`agent-client.git-credential op=${/^(get|store|erase)$/.test(rest[0] ?? '') ? rest[0] : 'other'} answered=${lines.length ? 'yes' : 'no'}`)
+      for (const l of lines) deps.out(l)
+      return 0
+    }
     if (!(VERBS as readonly string[]).includes(verb)) refuse('usage', `no verb ${verb} (cmdr-agent --help)`)
     // launch decides for itself where its key comes from: install from the environment, run, exec and status from the
     // launcher's home, stop, start and uninstall none (session launcher design 0.2.4 § 3.1, AC-17). Every other verb: below.
