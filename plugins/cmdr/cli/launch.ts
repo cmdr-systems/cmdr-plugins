@@ -21,6 +21,8 @@ import { HomeMoved, LeaseLost, memoryDirOf, pull as homePull, push as homePush, 
 import { machine as thisMachine, type Machine } from '../home/machine.js'
 import { flockExclusive, readHolderFile, type Holder, type Lock } from '../state-dir.js'
 import { CLI_TIMEOUT_MS, parseArgs, RETRY_AFTER_MS } from './main.js'
+import { githubLockdown, routedEnv } from './github-lockdown.js'
+import { spawnSync } from 'node:child_process'
 
 /** The home's `config.json` (design § 3.1): never the key, no timestamp (the file's mtime says when). */
 export type LaunchConfig = {
@@ -62,6 +64,9 @@ export type LaunchState = {
    *  session or `install` reuses a renamed agent's home (0.2.24). Absent: config.json's. The home, folder and unit keep
    *  config.json's handle; only the session follows a rename. */
   handle?: string
+  /** The organization's "Route GitHub through cmdr" (FORGE-5 design 0.2.4 § 3.3), as `/agent/me` last said: the next
+   *  session starts locked to cmdr's read-only helper (github-lockdown.ts). Absent: off. Written by the daemon only. */
+  routeGithub?: true
 }
 export const FRESH_STATE: LaunchState = Object.freeze({ stopped: false, lastStartAt: null, lastEndAt: null, backoffStep: 0, backoffUntil: null })
 
@@ -545,7 +550,7 @@ const readStateFile = (dir: string): LaunchState => {
   if (!j) return { ...FRESH_STATE }
   const iso = (v: unknown) => (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null)
   const step = j.backoffStep === 1 || j.backoffStep === 2 ? j.backoffStep : 0
-  return { stopped: j.stopped === true, ...(j.stopped === true && (j.stoppedReason === 'agent-removed' || j.stoppedReason === 'home-released') ? { stoppedReason: j.stoppedReason } : {}), ...(typeof j.heldBy === 'string' && j.heldBy ? { heldBy: j.heldBy.slice(0, 80) } : {}), ...(j.homeSync === 'off' ? { homeSync: 'off' as const } : {}), lastStartAt: iso(j.lastStartAt), lastEndAt: iso(j.lastEndAt), backoffStep: step, backoffUntil: iso(j.backoffUntil), ...(typeof j.handle === 'string' && HANDLE.test(j.handle) ? { handle: j.handle } : {}) }
+  return { stopped: j.stopped === true, ...(j.stopped === true && (j.stoppedReason === 'agent-removed' || j.stoppedReason === 'home-released') ? { stoppedReason: j.stoppedReason } : {}), ...(typeof j.heldBy === 'string' && j.heldBy ? { heldBy: j.heldBy.slice(0, 80) } : {}), ...(j.homeSync === 'off' ? { homeSync: 'off' as const } : {}), lastStartAt: iso(j.lastStartAt), lastEndAt: iso(j.lastEndAt), backoffStep: step, backoffUntil: iso(j.backoffUntil), ...(typeof j.handle === 'string' && HANDLE.test(j.handle) ? { handle: j.handle } : {}), ...(j.routeGithub === true ? { routeGithub: true as const } : {}) }
 }
 const writeStateFile = (dir: string, st: LaunchState) => writeWhole(join(dir, STATE_FILE), `${JSON.stringify(st, null, 2)}\n`, 0o600)
 /** The session's `activity.state` (the plugin writes it; the launcher only reads it, for `status`). */
@@ -743,11 +748,24 @@ function exec(o: Opts, deps: LaunchDeps) {
   })
   const own = readJson<unknown>(join(deps.env.CLAUDE_CONFIG_DIR?.trim() || join(deps.userHome, '.claude'), 'settings.json'))
   const { settings, next } = sessionSettings(config.bun, deps.pluginDir.replace(/\/+$/, ''), own)
+  // "Route GitHub through cmdr" (FORGE-5 design 0.2.4 § 3.3, AC-6): the session's own git credential chain, with
+  // cmdr's read-only helper (the wrapper's git-credential) as its only one; GitHub tokens out; gh and pushes denied.
+  const routed = readStateFile(join(home, LAUNCHER)).routeGithub === true
+  const lock = routed ? githubLockdown(join(home, LAUNCHER), wrapperOf(home)) : null
+  if (lock) {
+    // A repository's own .git/config can still name a helper, which no global setting overrides: refused (§ 3.3).
+    const local = spawnSync('git', ['-C', config.cwd, 'config', '--local', '--includes', '--get-all', 'credential.helper'], { encoding: 'utf8', env: { PATH: config.path } })
+    if (local.status === 0 && local.stdout.trim()) refuse('repo-credential-helper', `${config.cwd}'s own git config names a credential helper; with GitHub routed through cmdr the session can't start there: remove it (git config --local --unset-all credential.helper)`)
+    for (const d of lock.dirs) mkdirSync(d, { recursive: true, mode: 0o700 })
+    for (const f of lock.files) writeWhole(f.path, f.contents, f.mode)
+    const perms = (settings.permissions as { deny?: string[] } | undefined) ?? {}
+    settings.permissions = { ...perms, deny: [...new Set([...(perms.deny ?? []), ...lock.deny])] }
+  }
   const settingsPath = join(home, LAUNCHER, SESSION_SETTINGS_FILE)
   writeWhole(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, 0o600)
   if (next) env.CMDR_STATUSLINE_NEXT = next
   deps.chdir(config.cwd)
-  deps.execve(config.claude, [config.claude, '--dangerously-load-development-channels', 'plugin:cmdr@cmdr-crew', '--settings', settingsPath], env)
+  deps.execve(config.claude, [config.claude, '--dangerously-load-development-channels', 'plugin:cmdr@cmdr-crew', '--settings', settingsPath], routedEnv(env, lock))
 }
 
 // ── run (the daemon) ──
@@ -810,7 +828,7 @@ async function answerPrompts(deps: LaunchDeps, config: LaunchConfig, name: strin
 }
 
 /** Whether `/agent/me` lists a live session: any entry in its `sessions` (design § 3.3 step 2). */
-type MeSessions = { sessions?: unknown[] }
+type MeSessions = { sessions?: unknown[]; github?: { routeThroughCmdr?: unknown } }
 
 /** How long after our own session ended a session still listed may be ours: cmdr.mc seeing its socket close. */
 export const OWN_END_GRACE_MS = 60_000
@@ -894,6 +912,15 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
     // at its top across awaits (tmux, cmdr.mc, a spawn's five seconds), and wrote that whole object back: a `launch
     // stop` in between was undone, and the next tick restarted the session (audit K-1). Every write of the daemon's
     // takes `stopped` from the file as it is at that moment; what it returns is what it wrote.
+    // The organization's "Route GitHub through cmdr" as /agent/me says it (FORGE-5 § 3.3): kept for the next session's
+    // start (exec reads it), written only when it changes. A cmdr.mc that says nothing: off.
+    const rememberRoute = (me: MeSessions) => {
+      const on = me?.github?.routeThroughCmdr === true
+      const st = readStateFile(dir)
+      if (on === (st.routeGithub === true)) return
+      const { routeGithub: _, ...rest } = st
+      writeStateFile(dir, on ? { ...rest, routeGithub: true } : rest)
+    }
     const save = (st: LaunchState): LaunchState => {
       const merged = { ...st, stopped: readStateFile(dir).stopped }
       writeStateFile(dir, merged)
@@ -1076,6 +1103,7 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
         let live: boolean | null = null
         try {
           const me = (await retrying(deps, () => client.me())) as unknown as MeSessions
+          rememberRoute(me)
           live = Array.isArray(me.sessions) && me.sessions.length > 0
         } catch {
           live = null
@@ -1105,6 +1133,7 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
           sinceMe = 1 // asked now: a session it starts is next polled HANDLE_POLL_TICKS ticks on
           try {
             const me = (await retrying(deps, () => client.me())) as unknown as MeSessions
+            rememberRoute(me)
             otherLive = !endedForRestart && anotherLive(me.sessions, readStateFile(dir), now())
           } catch (e) {
             const code = statusOf(e)
