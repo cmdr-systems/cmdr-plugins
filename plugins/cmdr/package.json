@@ -1,6 +1,6 @@
 {
   "name": "claude-channel-cmdr",
-  "version": "0.3.35",
+  "version": "0.3.36",
   "license": "UNLICENSED",
   "private": true,
   "type": "module",

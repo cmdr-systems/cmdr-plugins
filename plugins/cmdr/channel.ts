@@ -6,8 +6,11 @@
 //
 // Boot sequence, in the order the session sees it:
 //
-//   1. the MCP server connects; on start we catch up on what arrived while we
-//      were away (our unread), but HOLD it (the boot gate below);
+//   1. the MCP server connects; on start we ask cmdr.mc for the startup digest
+//      (startup-digest.ts: tasks in progress, the 3 conversations we last
+//      posted in, unread mentions, the rest as a list), sent as the one
+//      `startup-context` notification just before the wake; without it, we
+//      catch up on our unread, paced, and HOLD it (the boot gate below);
 //   2. the startup wake, once: after cmdr.mc's socket said `ready` AND the
 //      harness listed our tools (wake-gate.ts), deferred past the enclosing
 //      exchange the way Slack's is; delivered again when no turn starts on it
@@ -40,6 +43,7 @@ import { Link, writeLink, type LinkTarget } from './agent-client/link.js'
 import { Session, SessionRefused, type SessionOk, type SessionScope } from './agent-client/session.js'
 import { Backoff, isFinal, refusalName, type Refusal } from './agent-client/reconnect.js'
 import { awaits, isGoAhead, reactionsLine } from './reactions.js'
+import { digestIds, isDigest, renderDigest, STARTUP_DIGEST_TIMEOUT_MS } from './startup-digest.js'
 
 // ── cmdr.mc ────────────────────────────────────────────────────────────
 
@@ -400,6 +404,10 @@ export interface ChannelDeps {
   stamp?(tag: string): void
   heartbeatIntervalMs?: number
   wakeDeferMs?: number
+  /** The least time between two catch-up requests (resume-after-restart design 0.1.1 § 3.3): at most 2 a second. */
+  catchUpSpacingMs?: number
+  /** How long the boot waits for the startup digest (§ 3.2); default STARTUP_DIGEST_TIMEOUT_MS. */
+  startupDigestTimeoutMs?: number
   /** admission.ts's re-read intervals (tests shorten them) */
   peopleRefreshMs?: number
   unknownRefreshMs?: number
@@ -771,6 +779,10 @@ export async function startChannel(deps: ChannelDeps): Promise<Channel> {
   // ── the startup wake (wake-gate.ts) ──────────────────────────────────
 
   const wakeGate = new WakeGate()
+  // The startup digest, rendered (§ 3.2): set by the boot, sent with the first wake, then dropped. Its whole-carried
+  // ids go to /agent/startup/seen once it's delivered (design 0.1.2, F-746-2): shown whole is read, as a live delivery is.
+  let startupContext: string | null = null
+  let startupSeenIds: string[] = []
   const timers = new Set<ReturnType<typeof setTimeout>>()
   const clock = deps.now ?? Date.now
   // The belt (wake-gate.ts WakeBelt): a wake no turn started on is delivered
@@ -791,8 +803,24 @@ export async function startChannel(deps: ChannelDeps): Promise<Channel> {
     // promise home still confirms it.
     const attempt = belt.delivered(clock())
     if (attempt === 1) beltArmed = deps.hooksListening?.() === true
-    mcp
-      .notification({ method: 'notifications/claude/channel', params: { content: WAKE_PROMPT, meta: {} } })
+    // The startup digest, on the first wake only, just before it (resume-after-restart design 0.1.1 § 3.2): the one
+    // `startup-context` notification the contract allows. Fail-open: its failure never holds the wake. A re-wake
+    // repeats the token, not the context.
+    const context = attempt === 1 ? startupContext : null
+    startupContext = null
+    ;(context
+      ? mcp.notification({ method: 'notifications/claude/channel', params: { content: context, meta: { kind: 'startup-context' } } }).then(
+          () => {
+            stamp('startup_context_delivered')
+            const ids = startupSeenIds
+            startupSeenIds = []
+            if (ids.length) void api('/agent/startup/seen', { method: 'POST', body: { messageIds: ids } }).catch((e) => log(`marking the startup digest read failed: ${e}`))
+          },
+          (e) => log(`startup context delivery failed: ${e}`),
+        )
+      : Promise.resolve()
+    )
+      .then(() => mcp.notification({ method: 'notifications/claude/channel', params: { content: WAKE_PROMPT, meta: {} } }))
       .then(() => {
         stamp(attempt === 1 ? 'wake_delivered attempt=1' : `wake_redelivered attempt=${attempt}`)
         // Without the belt, the boot gate opens on delivery, as it always has. With it, the held
@@ -1952,6 +1980,14 @@ export async function startChannel(deps: ChannelDeps): Promise<Channel> {
     const recent = await api<Message[]>(`/agent/conversations/${c.id}/messages?limit=${Math.min(c.unread, 20)}`)
     for (const m of recent) await offer(c, m)
   }
+  // At most 2 catch-up requests a second (resume-after-restart design 0.1.1 § 3.3): 18 at once were all refused 429.
+  const spacing = deps.catchUpSpacingMs ?? 500
+  let lastCatchUpAt = 0
+  async function paced(): Promise<void> {
+    const wait = lastCatchUpAt + spacing - clock()
+    if (wait > 0) await new Promise<void>((r) => later(wait, r))
+    lastCatchUpAt = clock()
+  }
   async function catchUpAll(): Promise<void> {
     let all: Conversation[]
     try {
@@ -1966,6 +2002,7 @@ export async function startChannel(deps: ChannelDeps): Promise<Channel> {
       // A feed never wakes us (hears()): nothing to catch up on.
       if (!c.unread || isFeed(c)) continue
       try {
+        await paced()
         await catchUp(c)
       } catch (e) {
         catchUpLater.set(c.id, (e as { retryAfterMs?: number })?.retryAfterMs ?? 0)
@@ -1974,7 +2011,41 @@ export async function startChannel(deps: ChannelDeps): Promise<Channel> {
       }
     }
   }
-  await catchUpAll()
+  // The start (resume-after-restart design 0.1.1 § 3.2): one digest in place of a catch-up per conversation. What it
+  // carries in full is recorded as delivered, so a copy arriving live isn't delivered again (F-56-2). An older cmdr.mc
+  // (404), a failure, or no answer within the timeout: the paced catch-up, as before, and a bare wake.
+  async function startupDigest(): Promise<boolean> {
+    const timeoutMs = deps.startupDigestTimeoutMs ?? STARTUP_DIGEST_TIMEOUT_MS
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const d = await Promise.race([
+        api<unknown>('/agent/startup'),
+        new Promise<never>((_, no) => {
+          timer = setTimeout(() => no(Object.assign(new Error('startup digest timed out'), { status: 'timeout' })), timeoutMs)
+        }),
+      ])
+      if (!isDigest(d)) throw Object.assign(new Error('startup digest unreadable'), { status: 'unreadable' })
+      // Admission as everywhere (admission.ts): a message from anyone outside the crew is withheld, its body never shown.
+      const admitted = new Map<string, boolean>()
+      for (const m of [...d.top.flatMap((t) => t.messages), ...d.addressed]) {
+        const a = m.author
+        if (!a || admitted.has(`${a.kind}:${a.id}`)) continue
+        admitted.set(`${a.kind}:${a.id}`, (a.kind === 'agent' && a.id === me.id) || !!(await admission.roleOf(a)))
+      }
+      startupContext = renderDigest(d, (a) => !!a && admitted.get(`${a.kind}:${a.id}`) === true)
+      startupSeenIds = digestIds(d)
+      for (const id of startupSeenIds) remember(id)
+      stamp(`startup_digest top=${d.top.length} addressed=${d.addressed.length} others=${d.others.length} tasks=${d.tasks.length}`)
+      return true
+    } catch (e) {
+      stamp(`startup_digest_failed status=${statusOf(e)}`)
+      log(`startup digest unavailable (${e}); catching up conversation by conversation`)
+      return false
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+  if (!(await startupDigest())) await catchUpAll()
 
   const socket = deps.openSocket()
   // The reconnect after cmdr.mc closes us (design § 3 F-2): the last refusal since this socket last connected, and
@@ -1994,7 +2065,8 @@ export async function startChannel(deps: ChannelDeps): Promise<Channel> {
         listLater = false
         await catchUpAll()
       }
-      await Promise.all([...catchUpLater.keys()].map((id) => retryOne(id, new Backoff(clock, deps.rand ?? Math.random))))
+      // One at a time, paced (§ 3.3): never a burst the limiter refuses.
+      for (const id of [...catchUpLater.keys()]) await retryOne(id, new Backoff(clock, deps.rand ?? Math.random))
     })().finally(() => {
       retrying = false
     })
@@ -2012,6 +2084,7 @@ export async function startChannel(deps: ChannelDeps): Promise<Channel> {
         return
       }
       try {
+        await paced()
         await catchUp(c)
         catchUpLater.delete(id)
         stamp(`catchup_retried conversation=${id}`)
