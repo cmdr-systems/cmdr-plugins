@@ -136,10 +136,16 @@ export function decide(L: string | null, S: string | null, M: string | null): De
   }
   // Changed locally since the last sync (or never synced).
   if (L === M) return 'keep'
+  // Missing here is not evidence of a deletion (design 0.1.43): a moved working directory or a re-provisioned box
+  // leaves memory/* or files/* absent with .home-state intact, and pushing that would delete it for every machine. So
+  // an absent file is made the home's again; a deletion lost to a crash comes back and is made again.
   if (L === null) return M === null ? 'keep' : 'fetch'
-  // Never synced and not in the home (design 0.1.24): kept, and the next push adds it. A box pushes at most
-  // PUSH_FILES_PER_TICK a tick, so its backlog is exactly these files; setting them aside at each start emptied the home.
-  if (S === null && M === null) return 'keep'
+  // H-7 (design 0.1.43): edited here, and the home still has what this machine last synced (M = S), so nobody else
+  // changed it: a push this machine still owes (a stop that skipped the final push, a tick that hadn't come round).
+  // Kept, and the next push sends it; setting it aside started the session on the old copy. Never synced and not in
+  // the home (S = M = null, design 0.1.24) is this rule's case: a box pushes at most PUSH_FILES_PER_TICK a tick, so its
+  // backlog is exactly these files; setting them aside at each start emptied the home.
+  if (M === S) return 'keep'
   return M === null ? 'conflict-then-delete' : 'conflict-then-fetch'
 }
 
