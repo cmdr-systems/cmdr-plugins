@@ -39,11 +39,13 @@ import { appendFileSync, chmodSync, mkdirSync, rmSync, writeFileSync } from 'nod
 import { open, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { startChannel, type Api } from './channel.js'
 import { McClient } from './agent-client/client.js'
 import type { Attachment, FileTransport } from './files.js'
 import { MODE_FILE } from './mode.js'
+import { leave, watchClient } from './client-watch.js'
 import { standDown } from './stand-down.js'
 import { ACTIVITY_SOCK_FILE, claimStateDir, realClaimDeps, StateDirInUse } from './state-dir.js'
 
@@ -87,6 +89,23 @@ function stamp(tag: string): void {
   } catch {}
 }
 stamp(`server_started pid=${process.pid}`)
+
+// The cmdr.mc socket, once the channel opens it: closed first when the client goes, so cmdr.mc sees the agent leave.
+let liveSocket: { disconnect(): unknown } | null = null
+
+// This server lives only as long as its client (client-watch.ts, BUGS-49 D-1), installed before anything else starts,
+// so a server still in its start and a standing-down one are covered. Stdin is read from here on, into a buffer the
+// MCP transport takes over when it connects: under bun a stream's `end` fires only once something reads it, and the
+// transport reads only at the end of the start (after /agent/me, which has no timeout). Nothing is lost: the buffer
+// holds what arrives until then (an MCP client sends its `initialize` and waits for the answer).
+const stdin = new PassThrough()
+process.stdin.pipe(stdin)
+watchClient({
+  stdin: process.stdin,
+  ppid: () => process.ppid,
+  onGone: (reason, recorded, current) =>
+    leave(reason, recorded, current, { stamp, close: () => liveSocket?.disconnect(), exit: (code) => process.exit(code) }),
+})
 
 // agent-client's McClient (local-agents S5): the same request as before, no timeout unless a call names one (R-12, PD-9).
 const client = McClient.create({ apiUrl: API, key: KEY })
@@ -158,13 +177,14 @@ const serveHooks = (sock: string) => {
 // was opened (local-agents design § 3.3). Except `state-dir-in-use`: another session holds this agent's directory, and
 // this one stands down (stand-down.ts, LOCAL-AGENTS-41) rather than fail, since Claude Code caches a failure for the
 // folder and would skip the agent's own next session.
-const transport = new StdioServerTransport()
+const transport = new StdioServerTransport(stdin, process.stdout)
 const started = await startChannel({
   api,
   files,
   inboxDir: join(STATE_DIR, 'inbox'),
   openSocket: () => {
     const s = client.socket()
+    liveSocket = s
     return Object.assign(s, {
       out: (event: string, data: unknown) => s.emit(event, data),
       // Never buffered for a reconnect: a compaction can't wait for one.
@@ -180,7 +200,8 @@ const started = await startChannel({
   // A local agent's session claims its state directory before any socket to cmdr.mc (local-agent sessions design
   // 0.1.6 § 3.4): the lock, one probe under it, then remove and bind. A refusal (`state-dir-in-use`) ends the start.
   claimStateDir: async () => {
-    await claimStateDir(STATE_DIR, realClaimDeps(serveHooks))
+    // An orphan holding this directory is ended first (state-dir.ts, D-2); its steps are stamped here.
+    await claimStateDir(STATE_DIR, { ...realClaimDeps(serveHooks), stamp })
   },
   activityStatePath: join(STATE_DIR, 'activity.state'),
   // A wake no turn started on is delivered again only when the hooks can tell us a turn started (wake-gate.ts).
@@ -211,7 +232,8 @@ const started = await startChannel({
   process.stderr.write(`cmdr channel: ${e instanceof Error ? e.message : String(e)}\n`)
   process.exit(1)
 })
-// Standing down: the MCP server is up with no tools; nothing else here runs, and the process ends with Claude Code's.
+// Standing down: the MCP server is up with no tools; nothing else here runs, and the process ends when its client
+// goes (the watch above).
 if (!started) await new Promise<never>(() => {})
 channel = started!
 
