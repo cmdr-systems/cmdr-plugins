@@ -216,8 +216,11 @@ export function eventOfVerdict(v: TickVerdict): { tag: LaunchEvent; fields: Reco
  *  never connects. `trust`: "Quick safety check … Yes, I trust this folder", only for the agent's own folder (the one
  *  `install` was given or made), and its default is "No, exit", so the cursor is moved down first; Claude Code then
  *  keeps the trust itself. `dev-channels`: the development-channels warning, its default "1. I am using this for local
- *  development" accepted. Anything else, any other folder's trust question included, is never answered. */
-export type PromptArm = 'trust' | 'dev-channels'
+ *  development" accepted. `text-style` (design 0.2.34, BUGS-71): Claude Code's first-run "Let's get started. Choose the
+ *  text style…" screen on a Mac where it has never run interactively, its default *Auto (match terminal)* accepted with
+ *  one Enter, once per start; it shows no *Enter to confirm* footer, so it is matched on both its lines and the cursor.
+ *  Anything else, any other folder's trust question included, is never answered. */
+export type PromptArm = 'trust' | 'dev-channels' | 'text-style'
 export type PromptAnswer = { arm: PromptArm; keys: ('Down' | 'Enter')[] }
 
 /** Whether the screen names `folder` on a line of its own, wrapped across lines or not (tmux's width wraps long paths). */
@@ -232,12 +235,18 @@ function namesFolder(lines: string[], folder: string): boolean {
   return false
 }
 
+/** The first-run text-style screen's two lines (whitespace removed), both required, and its default row with the cursor
+ *  on it (Claude Code 2.1.334–2.1.336, BUGS-71). */
+const TEXT_STYLE_LINES = ["Let'sgetstarted.", 'Choosethetextstylethatlooksbestwithyourterminal']
+const TEXT_STYLE_DEFAULT = /^❯\s*(✔\s*)?Auto \(match terminal\)$/
+
 /** What to press for a captured screen (`tmux capture-pane -p`): null when it shows none of the named questions with
  *  its cursor where the answer expects. `folders`: the agent's folder as configured and as the system resolves it
  *  (macOS shows /private/tmp for /tmp). */
 export function answerFor(screen: string, folders: readonly string[]): PromptAnswer | null {
-  const lines = screen.split('\n').map((l) => l.trim()).filter(Boolean)
+  const lines = screen.replace(/\u2019/g, "'").split('\n').map((l) => l.trim()).filter(Boolean)
   const flat = lines.join('').replace(/\s+/g, '')
+  if (TEXT_STYLE_LINES.every((l) => flat.includes(l))) return lines.some((l) => TEXT_STYLE_DEFAULT.test(l)) ? { arm: 'text-style', keys: ['Enter'] } : null
   if (!flat.includes('Entertoconfirm')) return null
   if (flat.includes('Yes,Itrustthisfolder')) {
     if (!folders.some((f) => f && namesFolder(lines, f.replace(/\/+$/, '')))) return null
@@ -803,7 +812,7 @@ export const foldersOf = (cwd: string, userHome: string): string[] => {
  *  to `windowMs` (0: one look), presses what `answerFor` says, and stops once the development-channels question is
  *  answered (Claude Code's last) or the session is gone. A screen waiting on a question it doesn't know is logged once
  *  per session (`prompt-waiting`, `said.waiting`), never answered. */
-async function answerPrompts(deps: LaunchDeps, config: LaunchConfig, name: string, event: (tag: LaunchEvent, fields?: Record<string, string>) => void, windowMs: number, now: () => number, sleep: (ms: number) => Promise<void>, said: { waiting: boolean }): Promise<void> {
+async function answerPrompts(deps: LaunchDeps, config: LaunchConfig, name: string, event: (tag: LaunchEvent, fields?: Record<string, string>) => void, windowMs: number, now: () => number, sleep: (ms: number) => Promise<void>, said: Asked): Promise<void> {
   const target = `=${name}:`
   const folders = foldersOf(config.cwd, deps.userHome)
   const end = now() + windowMs
@@ -813,11 +822,15 @@ async function answerPrompts(deps: LaunchDeps, config: LaunchConfig, name: strin
     if (!(await hasSession(deps, config.tmux, name))) return
     const cap = await deps.run([...tmuxOn(config.tmux), 'capture-pane', '-p', '-t', target], TMUX_TIMEOUT_MS)
     const a = cap.code === 0 ? answerFor(cap.stdout, folders) : null
-    if (a) {
+    // The text-style screen gets its one Enter once per start (AC-54): a screen still showing it after that is left.
+    if (a && !(a.arm === 'text-style' && said.textStyle)) {
       await deps.run([...tmuxOn(config.tmux), 'send-keys', '-t', target, ...a.keys], TMUX_TIMEOUT_MS)
       keys += a.keys.length
+      if (a.arm === 'text-style') said.textStyle = true
       if (a.keys.includes('Enter')) event('launch.session.prompt-answered', { arm: a.arm })
       if (a.arm === 'dev-channels') return
+    } else if (a) {
+      // answered already this start
     } else if (!said.waiting && cap.code === 0 && cap.stdout.replace(/\s+/g, '').includes('Entertoconfirm')) {
       event('launch.session.prompt-waiting', { reason: 'unknown' })
       said.waiting = true
@@ -826,6 +839,15 @@ async function answerPrompts(deps: LaunchDeps, config: LaunchConfig, name: strin
     await sleep(PROMPT_POLL_MS)
   }
 }
+
+/** What a session's start has said so far (design 0.2.15, 0.2.35): its unknown question, its text-style answer and its
+ *  unheard report, each once per start. */
+type Asked = { waiting: boolean; textStyle: boolean; unheard: boolean }
+const freshAsked = (): Asked => ({ waiting: false, textStyle: false, unheard: false })
+
+/** Whether a session up since `startedAt`, not heard from, has gone PROMPT_WATCH_MS unheard (design 0.2.35, AC-55):
+ *  whatever its screen, the person is told to attach. It ends once the session is heard from, or its start ends. */
+export const unheardAt = (startedAt: string | null, now: number): boolean => !!startedAt && now - Date.parse(startedAt) >= PROMPT_WATCH_MS
 
 /** Whether `/agent/me` lists a live session: any entry in its `sessions` (design § 3.3 step 2). */
 type MeSessions = { sessions?: unknown[]; github?: { routeThroughCmdr?: unknown } }
@@ -901,7 +923,13 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
     let leave: () => void = () => {}
     const left = new Promise<void>((r) => (leave = r))
     let stretch: string | null = null // the last logged skip, so a stretch logs once (plan § 4, PN-1)
-    const asked = { waiting: false } // this session's unknown question, logged once (design 0.2.15)
+    const asked = freshAsked() // what this session's start has said, each once (design 0.2.15, 0.2.35)
+    // A session not heard from by PROMPT_WATCH_MS is said once per start, whatever its screen (0.2.35, AC-55).
+    const sayUnheard = (startedAt: string | null) => {
+      if (asked.unheard || !unheardAt(startedAt, now()) || heardSince(home, startedAt)) return
+      event('launch.session.prompt-waiting', { reason: 'unheard' })
+      asked.unheard = true
+    }
     let refusedUntil = 0 // a refused key: /agent/me again only after REFUSED_RETRY_MS (AC-7)
     let sinceMe = HANDLE_POLL_TICKS // ticks with the session up since the last poll: the first tick polls (0.2.26)
     let refusedUp = false // a generic 401 while the session is up, logged once until a poll answers (AC-40 b)
@@ -1052,7 +1080,10 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
       if (leaseId && !up && st.stopped) await letGo()
       // A session up but not yet heard from since it started (one adopted at a daemon start, or a question that came
       // late) gets one look per tick.
-      if (up && !st.stopped && !heardSince(home, st.lastStartAt)) await answerPrompts(deps, config, name, event, 0, now, sleep, asked)
+      if (up && !st.stopped && !heardSince(home, st.lastStartAt)) {
+        await answerPrompts(deps, config, name, event, 0, now, sleep, asked)
+        sayUnheard(st.lastStartAt)
+      }
       // The session up: /agent/me on the first tick and every HANDLE_POLL_TICKS-th after (design 0.2.26 § 3.3 step 1),
       // for a rename (the session follows it) or a removal (the session ends); on other ticks nothing is asked.
       if (up && !st.stopped) {
@@ -1227,8 +1258,11 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
       wasUp = true
       watch = { since: now(), stage: 'waiting' }
       event('launch.session.started')
-      asked.waiting = false
-      if (!st.stopped) await answerPrompts(deps, config, name, event, PROMPT_WATCH_MS, now, sleep, asked)
+      Object.assign(asked, freshAsked())
+      if (!st.stopped) {
+        await answerPrompts(deps, config, name, event, PROMPT_WATCH_MS, now, sleep, asked)
+        if (await hasSession(deps, config.tmux, name)) sayUnheard(st.lastStartAt)
+      }
       // The stop came while the session was still coming up, so stop's own kill found nothing to end: end it here.
       // The next tick sees it gone and logs the stopped end.
       if (st.stopped) await deps.run([...tmuxOn(config.tmux), 'kill-session', '-t', `=${name}`], TMUX_TIMEOUT_MS)
@@ -1278,13 +1312,19 @@ async function status(o: Opts, deps: LaunchDeps) {
   const now = (deps.now ?? Date.now)()
   const last = readEvents(dir).reverse().find((l) => / launch\.session\.(started|skipped|ended|failed)\b/.test(l)) ?? ''
   const screen = up && !heardSince(home, st.lastStartAt) ? await deps.run([...tmuxOn(config.tmux), 'capture-pane', '-p', '-t', `=${name}:`], TMUX_TIMEOUT_MS) : null
-  const asking = screen && screen.code === 0 && screen.stdout.replace(/\s+/g, '').includes('Entertoconfirm')
+  const shown = screen && screen.code === 0 ? screen.stdout : null
+  const answering = shown !== null && !!answerFor(shown, foldersOf(config.cwd, deps.userHome))
+  const asking = shown !== null && shown.replace(/\s+/g, '').includes('Entertoconfirm')
+  // Past PROMPT_WATCH_MS unheard, every screen says to attach (0.2.35, AC-55): an unknown question by its own line,
+  // anything else, an answerable screen whose answer didn't take included, as unheard, never "answering" for ever.
   const session = up
-    ? asking
-      ? answerFor(screen.stdout, foldersOf(config.cwd, deps.userHome))
-        ? `starting: answering Claude Code's start question (since ${st.lastStartAt ?? 'unknown'})`
-        : `waiting on a question in its session the launcher doesn't answer: ${attachLine(config.tmux, name)}`
-      : `running since ${st.lastStartAt ?? 'unknown'}`
+    ? asking && !answering
+      ? `waiting on a question in its session the launcher doesn't answer: ${attachLine(config.tmux, name)}`
+      : screen && unheardAt(st.lastStartAt, now)
+        ? `not heard from since it started at ${st.lastStartAt}: see what its session shows: ${attachLine(config.tmux, name)}`
+        : answering
+          ? `starting: answering Claude Code's start question (since ${st.lastStartAt ?? 'unknown'})`
+          : `running since ${st.lastStartAt ?? 'unknown'}`
     : st.stopped && st.stoppedReason === 'agent-removed'
       ? `removed from its crew: its key no longer works (${wrapperOf(home)} launch uninstall --home ${home} takes it off this machine)`
       : st.stopped
