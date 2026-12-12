@@ -737,6 +737,15 @@ export function sessionSettings(bun: string, pluginDir: string, own: unknown): {
   return { settings: { statusLine, idleCompaction: false }, next }
 }
 
+/** The session's Read of its own inbox (design 0.2.36 § 3.3 step 5, AC-56; BUGS-72): the plugin downloads a message's
+ *  files to `<CMDR_STATE_DIR>/inbox`, outside the folder the session works in, so each Read of one needs this. One rule
+ *  in Claude Code's absolute-path form (`//` + the path), and one more for its real path when that differs. Read only,
+ *  the inbox only: not the session directory around it, and no write. */
+export function inboxReadRules(inbox: string, real: string | null): string[] {
+  const rule = (p: string) => `Read(/${p.replace(/\/+$/, '')}/**)`
+  return [...new Set([rule(inbox), ...(real ? [rule(real)] : [])])]
+}
+
 function exec(o: Opts, deps: LaunchDeps) {
   if (o.pos.length) refuse('usage', 'launch exec --home <dir>')
   const home = homeOf(deps, o.opt.home)
@@ -757,6 +766,17 @@ function exec(o: Opts, deps: LaunchDeps) {
   })
   const own = readJson<unknown>(join(deps.env.CLAUDE_CONFIG_DIR?.trim() || join(deps.userHome, '.claude'), 'settings.json'))
   const { settings, next } = sessionSettings(config.bun, deps.pluginDir.replace(/\/+$/, ''), own)
+  // The inbox, made now so its real path resolves (the plugin makes it lazily), and its Read allowed. Set before the
+  // GitHub lockdown below, whose merge spreads `permissions`: the allow and its deny sit side by side.
+  const inbox = join(stateDir, 'inbox')
+  mkdirSync(inbox, { recursive: true, mode: 0o700 })
+  let real: string | null = null
+  try {
+    real = realpathSync(inbox)
+  } catch {
+    real = null
+  }
+  settings.permissions = { allow: inboxReadRules(inbox, real) }
   // "Route GitHub through cmdr" (FORGE-5 design 0.2.4 § 3.3, AC-6): the session's own git credential chain, with
   // cmdr's read-only helper (the wrapper's git-credential) as its only one; GitHub tokens out; gh and pushes denied.
   const routed = readStateFile(join(home, LAUNCHER)).routeGithub === true
