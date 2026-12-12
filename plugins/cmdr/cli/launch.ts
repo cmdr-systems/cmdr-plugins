@@ -219,6 +219,7 @@ export function eventOfVerdict(v: TickVerdict): { tag: LaunchEvent; fields: Reco
  *  development" accepted. `text-style` (design 0.2.34, BUGS-71): Claude Code's first-run "Let's get started. Choose the
  *  text style…" screen on a Mac where it has never run interactively, its default *Auto (match terminal)* accepted with
  *  one Enter, once per start; it shows no *Enter to confirm* footer, so it is matched on both its lines and the cursor.
+ *  The footer is matched in any case: Claude Code 2.1.346 writes it "enter to confirm" (BUGS-75).
  *  Anything else, any other folder's trust question included, is never answered. */
 export type PromptArm = 'trust' | 'dev-channels' | 'text-style'
 export type PromptAnswer = { arm: PromptArm; keys: ('Down' | 'Enter')[] }
@@ -240,6 +241,12 @@ function namesFolder(lines: string[], folder: string): boolean {
 const TEXT_STYLE_LINES = ["Let'sgetstarted.", 'Choosethetextstylethatlooksbestwithyourterminal']
 const TEXT_STYLE_DEFAULT = /^❯\s*(✔\s*)?Auto \(match terminal\)$/
 
+/** Whether a screen shows a Claude Code question: its footer, "Enter to confirm" up to 2.1.339 and "enter to confirm"
+ *  by 2.1.346 (BUGS-75), so matched in any case and whatever its spacing. */
+export function asksToConfirm(screen: string): boolean {
+  return screen.replace(/\s+/g, '').toLowerCase().includes('entertoconfirm')
+}
+
 /** What to press for a captured screen (`tmux capture-pane -p`): null when it shows none of the named questions with
  *  its cursor where the answer expects. `folders`: the agent's folder as configured and as the system resolves it
  *  (macOS shows /private/tmp for /tmp). */
@@ -247,7 +254,7 @@ export function answerFor(screen: string, folders: readonly string[]): PromptAns
   const lines = screen.replace(/\u2019/g, "'").split('\n').map((l) => l.trim()).filter(Boolean)
   const flat = lines.join('').replace(/\s+/g, '')
   if (TEXT_STYLE_LINES.every((l) => flat.includes(l))) return lines.some((l) => TEXT_STYLE_DEFAULT.test(l)) ? { arm: 'text-style', keys: ['Enter'] } : null
-  if (!flat.includes('Entertoconfirm')) return null
+  if (!asksToConfirm(flat)) return null
   if (flat.includes('Yes,Itrustthisfolder')) {
     if (!folders.some((f) => f && namesFolder(lines, f.replace(/\/+$/, '')))) return null
     if (flat.includes('❯Yes,Itrustthisfolder')) return { arm: 'trust', keys: ['Enter'] }
@@ -285,7 +292,7 @@ export function channelStep(w: ChannelWatch, live: boolean | null, now: number):
 /** Whether the screen is Claude Code idle at its own input box, the one screen a reconnect is typed into (step 3d's
  *  discipline): no question waiting, and the input marker on an otherwise empty line. */
 export function idleAtInput(screen: string): boolean {
-  if (screen.replace(/\s+/g, '').includes('Entertoconfirm')) return false
+  if (asksToConfirm(screen)) return false
   return screen.split('\n').some((l) => /^\s*❯\s*$/.test(l))
 }
 
@@ -851,7 +858,7 @@ async function answerPrompts(deps: LaunchDeps, config: LaunchConfig, name: strin
       if (a.arm === 'dev-channels') return
     } else if (a) {
       // answered already this start
-    } else if (!said.waiting && cap.code === 0 && cap.stdout.replace(/\s+/g, '').includes('Entertoconfirm')) {
+    } else if (!said.waiting && cap.code === 0 && asksToConfirm(cap.stdout)) {
       event('launch.session.prompt-waiting', { reason: 'unknown' })
       said.waiting = true
     }
@@ -1334,7 +1341,7 @@ async function status(o: Opts, deps: LaunchDeps) {
   const screen = up && !heardSince(home, st.lastStartAt) ? await deps.run([...tmuxOn(config.tmux), 'capture-pane', '-p', '-t', `=${name}:`], TMUX_TIMEOUT_MS) : null
   const shown = screen && screen.code === 0 ? screen.stdout : null
   const answering = shown !== null && !!answerFor(shown, foldersOf(config.cwd, deps.userHome))
-  const asking = shown !== null && shown.replace(/\s+/g, '').includes('Entertoconfirm')
+  const asking = shown !== null && asksToConfirm(shown)
   // Past PROMPT_WATCH_MS unheard, every screen says to attach (0.2.35, AC-55): an unknown question by its own line,
   // anything else, an answerable screen whose answer didn't take included, as unheard, never "answering" for ever.
   const session = up
