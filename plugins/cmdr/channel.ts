@@ -40,6 +40,7 @@ import { z } from 'zod'
 import { continueGate, type GateVerdict, type MyTask, type Waiting } from './continue-gate.js'
 import { modeOf, openerOf, type Mode, type Opener } from './mode.js'
 import { Link, writeLink, type LinkTarget } from './agent-client/link.js'
+import { refusalOf } from './agent-client/client.js'
 import { Session, SessionRefused, type SessionOk, type SessionScope } from './agent-client/session.js'
 import { Backoff, isFinal, refusalName, type Refusal } from './agent-client/reconnect.js'
 import { awaits, isGoAhead, reactionsLine } from './reactions.js'
@@ -175,7 +176,7 @@ export type Activity = {
   createdAt: string
 }
 /** The fields add_task and update_task carry to cmdr.mc as given (it checks them). */
-const TASK_FIELDS = ['title', 'channelName', 'body', 'status', 'riskNotes', 'value', 'criticality', 'risk', 'days', 'acceptanceCriteria', 'subTasks', 'refs', 'branch', 'branches', 'parent', 'dependsOn', 'related', 'priority', 'labels', 'estimate', 'dueDate', 'linearId', 'linearUrl', 'shipsAs'] as const
+const TASK_FIELDS = ['title', 'channelName', 'body', 'status', 'blockedOn', 'riskNotes', 'value', 'criticality', 'risk', 'days', 'acceptanceCriteria', 'subTasks', 'refs', 'branch', 'branches', 'parent', 'dependsOn', 'related', 'priority', 'labels', 'estimate', 'dueDate', 'linearId', 'linearUrl', 'shipsAs'] as const
 const PRIORITIES = ['none', 'urgent', 'high', 'medium', 'low'] as const
 /** A task, whole, as the session reads it: EVERY field, the unset ones said
  *  so, so a session knows each one exists and can set it (update_task). */
@@ -257,6 +258,12 @@ const TASK_STATUSES = ['open', 'in_progress', 'blocked', 'review', 'done', 'canc
 /** A task's own fields, as add_task and update_task take them (lists are replaced whole; null clears). */
 const TASK_FIELD_SCHEMA = {
   body: { type: 'string', description: 'Notes, in Markdown' },
+  blockedOn: {
+    type: 'object',
+    description: "With status blocked: on whom and for what. When a person must act, name them in `person` (one of your crew's people): they get a \"Blocked on\" card in the task's channel and one notification. Without `person`, `what` is the task's blocked reason and nobody is notified.",
+    properties: { person: { type: 'string', description: "One of your crew's people, by name or user id" }, what: { type: 'string', description: 'What it is blocked on, or what you need from them' } },
+    required: ['what'],
+  },
   channelName: { type: ['string', 'null'], description: "Its channel's short name, at most 40 characters: what its channel is called instead of the title. '' or null: the title. Not sent to Linear" },
   riskNotes: { type: ['string', 'null'], description: 'What could go wrong, and how it would show (in words; risk is its score)' },
   value: { type: ['number', 'null'], enum: [1, 2, 3, 5, 8, 13, 20, null], description: "Cost of delay: what it's worth done, to its users or the business, relative to the project's other tasks" },
@@ -533,7 +540,10 @@ export async function startChannel(deps: ChannelDeps): Promise<Channel> {
   // What the agent said it's waiting on (waiting_on), until someone writes to it: the continue gate lets its turns
   // end while it holds, and cmdr.mc (told, kept in memory) doesn't nudge it, and shows it in crew_status.
   let waiting: Waiting | null = null
-  const tellWait = (w: Waiting) => api('/agent/crew/waiting', { method: 'POST', body: { on: w.on, what: w.what, ...(w.task ? { task: w.task } : {}) } })
+  /** What cmdr.mc answers a wait: with a person, the Blocked on card it posted (BUGS-58 § 3.1). */
+  type WaitAnswer = { notified?: 'person' | 'none'; card?: { link: string | null; person: { id: string; name: string } } }
+  const tellWait = (w: Waiting, card: { person?: string; chatId?: string; why?: string } = {}) =>
+    api<WaitAnswer>('/agent/crew/waiting', { method: 'POST', body: { on: w.on, what: w.what, ...(w.task ? { task: w.task } : {}), ...(card.person ? { person: card.person } : {}), ...(card.chatId ? { chat_id: card.chatId } : {}), ...(card.why ? { why: card.why } : {}) } })
   function endWait() {
     waiting = null
     stamp('wait_ended')
@@ -655,7 +665,7 @@ export async function startChannel(deps: ChannelDeps): Promise<Channel> {
         '',
         ...(!isQueue
           ? [
-              "Never end a turn on a plan. When you say what you'll do next, start it in the same turn: a turn that ends on \"next I'll…\" has started nothing, and nothing wakes you to do it. A turn you end with a task of yours in progress, or on a next step, is held open once, telling you to carry on. Stop when your work is done, or when you can't go on: then call waiting_on to say what you're waiting for (a person's answer, a review, CI, a deploy). If you sit idle with a task in progress and no wait said, the `tasks` bot (user_kind=\"bot\") nudges you in that task's channel: pick up where you left off, or say what you're waiting on. Its nudge needs no reply.",
+              "Never end a turn on a plan. When you say what you'll do next, start it in the same turn: a turn that ends on \"next I'll…\" has started nothing, and nothing wakes you to do it. A turn you end with a task of yours in progress, or on a next step, is held open once, telling you to carry on. Stop when your work is done, or when you can't go on: then call waiting_on to say what you're waiting for (a person's answer, a review, CI, a deploy). When a person must act, name them with `person` (one of your crew's people): only then is anyone notified, with a card in the task's channel. If you sit idle with a task in progress and no wait said, the `tasks` bot (user_kind=\"bot\") nudges you in that task's channel: pick up where you left off, or say what you're waiting on. Its nudge needs no reply.",
               '',
             ]
           : []),
@@ -919,13 +929,16 @@ export async function startChannel(deps: ChannelDeps): Promise<Channel> {
         {
           name: 'waiting_on',
           description:
-            "Say you can't go on until something comes: a person's answer or decision, a review, CI, a deploy. Call it before you end a turn you're stopping only to wait, so you aren't told to carry on and your crew sees what you're waiting for (crew_status). It holds until someone writes to you; say it again if you're still waiting then. Never use it to put off work you could do now: if anything you have is unblocked, do that instead. Like stay_quiet, it ends what the turn says: text you write after it is never posted, so send any answer with reply first.",
+            "Say you can't go on until something comes: a person's answer or decision, a review, CI, a deploy. Call it before you end a turn you're stopping only to wait, so you aren't told to carry on and your crew sees what you're waiting for (crew_status). When a person must act, name them with `person`: they get a \"Blocked on\" card in the task's channel (or chat_id) and one notification linking to it, and it's settled when they answer in its thread or react ✅/👍. Without `person`, nobody is notified. It holds until someone writes to you; say it again if you're still waiting then. Never use it to put off work you could do now: if anything you have is unblocked, do that instead. Like stay_quiet, it ends what the turn says: text you write after it is never posted, so send any answer with reply first.",
           inputSchema: {
             type: 'object',
             properties: {
               on: { type: 'string', description: "Who or what: a person's name, an agent's handle, CI, a deploy, a review" },
               what: { type: 'string', description: 'What you need from them, in a line' },
               task: { type: 'string', description: 'The task it holds up, e.g. CHECKOUT-12 (optional)' },
+              person: { type: 'string', description: "When a person must act: one of your crew's people (its director, collaborators, the platform superadmin), by name or user id. Refused if it isn't exactly one of them (person-unknown, person-ambiguous). Needs task or chat_id." },
+              chat_id: { type: 'string', description: 'With person and no task: the conversation the card goes in' },
+              why: { type: 'string', description: 'Why you need them, shown on the card (optional)' },
             },
             required: ['on', 'what'],
           },
@@ -1369,14 +1382,39 @@ export async function startChannel(deps: ChannelDeps): Promise<Channel> {
           const on = String(args.on ?? '').trim().slice(0, 100)
           const what = String(args.what ?? '').trim().slice(0, 500)
           const task = String(args.task ?? '').trim().slice(0, 50)
+          const person = String(args.person ?? '').trim().slice(0, 100)
+          const chatId = String(args.chat_id ?? '').trim()
+          const why = String(args.why ?? '').trim().slice(0, 500)
           if (!on || !what) return { ...text("on and what: who or what you're waiting on, and what you need from them"), isError: true }
-          waiting = { on, what, ...(task ? { task } : {}), at: new Date().toISOString() }
+          const wait: Waiting = { on, what, ...(task ? { task } : {}), at: new Date().toISOString() }
+          let answer: WaitAnswer | null = null
+          try {
+            answer = await tellWait(wait, { person, chatId, why })
+          } catch (e) {
+            // A person cmdr.mc can't resolve, or no place for their card: refused, and nothing is recorded (BUGS-58 § 3.1).
+            const r = refusalOf(e)
+            if (person && r.status === 400 && r.code) {
+              const matches = Array.isArray(r.detail?.matches) ? (r.detail!.matches as { id: string; name: string }[]).map((m) => `${m.name} (${m.id})`).join(', ') : ''
+              return { ...text(`Refused (${r.code}): ${String(r.detail?.message ?? e)}${matches ? `. They are: ${matches}. Say which, by id.` : ''}`), isError: true }
+            }
+            log(`telling cmdr.mc of the wait failed: ${e}`)
+          }
+          waiting = wait
           stamp('waiting_on')
-          const told = await tellWait(waiting).then(
-            () => true,
-            (e) => (log(`telling cmdr.mc of the wait failed: ${e}`), false),
-          )
-          return text(`Waiting on ${on}: ${what}. ${told ? 'Your crew sees it in crew_status. ' : ''}You can end your turn; you'll hear when someone writes to you.`)
+          const told = answer !== null
+          const card = answer?.card
+          // Said as it is (Scout on #757): a card not posted yet notifies when the sweep posts it; a person named with no
+          // card in the answer (an older cmdr.mc) wasn't notified.
+          const notified = card
+            ? card.link
+              ? `${card.person.name} is notified, once, with a link to the card (${card.link}). `
+              : `${card.person.name} will be notified when the card posts (within 2 minutes). `
+            : !told
+              ? ''
+              : person === ''
+                ? 'Nobody is notified: name a person with `person` if one must act. '
+                : `${person} wasn't notified: cmdr.mc made no card. `
+          return text(`Waiting on ${on}: ${what}. ${notified}${told ? 'Your crew sees it in crew_status. ' : ''}You can end your turn; you'll hear when someone writes to you.`)
         }
         case 'link_terminal': {
           if (!external || !deps.stateDir) return { ...text('Only a local agent links its terminal.'), isError: true }
