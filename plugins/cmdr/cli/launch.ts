@@ -67,6 +67,10 @@ export type LaunchState = {
   /** The organization's "Route GitHub through cmdr" (FORGE-5 design 0.2.4 § 3.3), as `/agent/me` last said: the next
    *  session starts locked to cmdr's read-only helper (github-lockdown.ts). Absent: off. Written by the daemon only. */
   routeGithub?: true
+  /** The restart this start carries out, still `started` in cmdr.mc (session launcher 0.2.37 § 3.3 step 7, BUGS-73):
+   *  written by the daemon when it carries out a queued one, and by `launch restart` (POST /agent/restarts' id); step
+   *  6's verdict closes it `done` or `failed` and clears it. Absent: nothing to close. */
+  restartId?: string
 }
 export const FRESH_STATE: LaunchState = Object.freeze({ stopped: false, lastStartAt: null, lastEndAt: null, backoffStep: 0, backoffUntil: null })
 
@@ -97,7 +101,7 @@ export const TMUX_FLOOR = { major: 2, minor: 0 } as const
 // ── the pure core ──────────────────────────────────────────────────────
 
 /** The closed event set (design 0.2.3 § 6). */
-export const LAUNCH_EVENTS = ['launcher.started', 'launcher.refused', 'launch.session.started', 'launch.session.skipped', 'launch.session.failed', 'launch.session.ended', 'launcher.marked', 'launcher.stopped', 'launch.session.prompt-answered', 'launch.session.prompt-waiting', 'launcher.cwd-changed', 'launcher.updated', 'launcher.session-moved', 'launcher.session-renamed', 'launch.session.channel-reconnect', 'launch.session.channel-missing', 'launch.restart', 'launch.restart.stale', 'launch.restart.blocked', 'launch.home.pulled', 'launch.home.pushed', 'launch.home.held-elsewhere', 'launch.home.released', 'launch.home.failed'] as const
+export const LAUNCH_EVENTS = ['launcher.started', 'launcher.refused', 'launch.session.started', 'launch.session.skipped', 'launch.session.failed', 'launch.session.ended', 'launcher.marked', 'launcher.stopped', 'launch.session.prompt-answered', 'launch.session.prompt-waiting', 'launcher.cwd-changed', 'launcher.updated', 'launcher.session-moved', 'launcher.session-renamed', 'launch.session.channel-reconnect', 'launch.session.channel-missing', 'launch.restart', 'launch.restart.stale', 'launch.restart.blocked', 'launch.restart.verdict-unsupported', 'launch.home.pulled', 'launch.home.pushed', 'launch.home.held-elsewhere', 'launch.home.released', 'launch.home.failed'] as const
 export type LaunchEvent = (typeof LAUNCH_EVENTS)[number]
 
 /** What a field of an event may hold: a reason, a state word. Never a message's text (design § 6, AC-12). */
@@ -278,16 +282,68 @@ export const CHANNEL_READY_MS = 30_000
 /** A restart asked for longer ago than this is not carried out (0.2.28, SL-1): the same window cmdr.mc reuses one in. */
 export const RESTART_FRESH_MS = 15 * 60_000
 export const RECONNECT_KEYS = '/mcp reconnect plugin:cmdr:cmdr'
-export type ChannelWatch = { since: number; stage: 'waiting' | 'reconnected' | 'done' }
-export type ChannelStep = { watch: ChannelWatch; act: 'none' | 'reconnect' | 'missing' }
+/** Every verdict is due by this long after the start (0.2.39, LS-37): the last reconnect (2 × CHANNEL_READY_MS) and
+ *  its CHANNEL_READY_MS. */
+export const RESTART_VERDICT_MS = 3 * CHANNEL_READY_MS
+/** A session's `since` is cmdr.mc's clock, a start's the Mac's (R-18): ordinary drift between them. */
+export const CLOCK_SKEW_MS = 5_000
+/** Step 6 reads `/agent/me` at most this often (plan 0.3.1, N73-4): the screen is read every poll, cmdr.mc is not. */
+export const CHANNEL_LOOK_MS = 5_000
 
-/** One look at a watch. `live`: `/agent/me` listed a session (null: not asked, or it didn't answer: nothing moves). */
-export function channelStep(w: ChannelWatch, live: boolean | null, now: number): ChannelStep {
-  if (w.stage === 'done' || now - w.since < CHANNEL_READY_MS || live === null) return { watch: w, act: 'none' }
-  if (live) return { watch: { ...w, stage: 'done' }, act: 'none' }
-  if (w.stage === 'waiting') return { watch: { since: now, stage: 'reconnected' }, act: 'reconnect' }
-  return { watch: { ...w, stage: 'done' }, act: 'missing' }
+/** A listed session's `since` (cmdr.mc's clock), or NaN: `/agent/me`'s sessions have this one parser. */
+const sinceOf = (x: unknown): number => Date.parse(String((x as { since?: unknown } | null)?.since ?? ''))
+
+/** Whether `/agent/me` lists THIS start's session (0.2.37 R1, AC-57): one whose `since` is ≥ the start − `skew`. A session
+ *  with no `since` never counts, and neither does the one a Restart just ended (still listed for up to OWN_END_GRACE_MS,
+ *  its `since` from before this start). No start known: nothing is this start's. Pure. */
+export function liveSince(sessions: unknown, startedAt: string | null, skew = CLOCK_SKEW_MS): boolean {
+  if (!Array.isArray(sessions)) return false
+  const start = startedAt ? Date.parse(startedAt) : NaN
+  // A session adopted with no start on record (a state.json from before lastStartAt): any session with a `since`.
+  if (!Number.isFinite(start)) return sessions.some((x) => Number.isFinite(sinceOf(x)))
+  return sessions.some((x) => sinceOf(x) >= start - skew)
 }
+
+/** A start's channel watch (0.2.27 step 6; 0.2.37/0.2.39, BUGS-73). `since`: when the deadlines count from (the start,
+ *  or the daemon's own start for a session it adopted); `startedAt`: the start `liveSince` judges sessions by;
+ *  `answered`: some look's `/agent/me` answered; `reconnectAt`: when the one reconnect was sent. */
+export type ChannelWatch = { since: number; startedAt: string | null; stage: 'waiting' | 'reconnected' | 'done'; answered: boolean; reconnectAt?: number }
+export type ChannelVerdict = 'live' | 'unheard' | 'screen' | 'unasked'
+export type ChannelStep = { watch: ChannelWatch; act: 'none' | 'reconnect' | 'verdict'; verdict?: ChannelVerdict }
+/** What one look's `/agent/me` said: this start's session listed, not listed, no answer, or not read this look. */
+export type ChannelMe = 'live' | 'absent' | 'unasked' | 'unread'
+
+/** One look at a watch (0.2.39 § 3.3 step 6). Before CHANNEL_READY_MS nothing. `live`: the verdict. Waiting: a reconnect
+ *  only on a fresh `absent` with the screen idle at its input box, until 2 × CHANNEL_READY_MS; at that moment `screen`
+ *  (it was answered, the screen never let a reconnect in) or `unasked` (no look was ever answered). Reconnected: `unheard`
+ *  CHANNEL_READY_MS after it. RESTART_VERDICT_MS is the ceiling for every verdict. Once per start: one reconnect, one
+ *  verdict. Pure. */
+export function channelStep(w: ChannelWatch, me: ChannelMe, idle: boolean, now: number): ChannelStep {
+  const t = now - w.since
+  if (w.stage === 'done' || t < CHANNEL_READY_MS) return { watch: w, act: 'none' }
+  if (me === 'live') return { watch: { ...w, stage: 'done', answered: true }, act: 'verdict', verdict: 'live' }
+  const seen: ChannelWatch = { ...w, answered: w.answered || me === 'absent' }
+  if (w.stage === 'reconnected') {
+    if (now - (w.reconnectAt ?? w.since) >= CHANNEL_READY_MS || t >= RESTART_VERDICT_MS) return { watch: { ...seen, stage: 'done' }, act: 'verdict', verdict: 'unheard' }
+    return { watch: seen, act: 'none' }
+  }
+  if (t < 2 * CHANNEL_READY_MS) {
+    if (me === 'absent' && idle) return { watch: { ...seen, stage: 'reconnected', reconnectAt: now }, act: 'reconnect' }
+    return { watch: seen, act: 'none' }
+  }
+  return { watch: { ...seen, stage: 'done' }, act: 'verdict', verdict: seen.answered ? 'screen' : 'unasked' }
+}
+/** Whether a look at `now` decides the watch's verdict (a deadline is due): waiting at 2 × CHANNEL_READY_MS, reconnected
+ *  CHANNEL_READY_MS after it, or RESTART_VERDICT_MS. Such a look reads `/agent/me` whatever CHANNEL_LOOK_MS says, so a
+ *  verdict is never given on a reading older than its look (Verify F-788-1). Pure. */
+export function verdictDue(w: ChannelWatch, now: number): boolean {
+  if (w.stage === 'done') return false
+  const t = now - w.since
+  if (t >= RESTART_VERDICT_MS) return true
+  return w.stage === 'reconnected' ? now - (w.reconnectAt ?? w.since) >= CHANNEL_READY_MS : t >= 2 * CHANNEL_READY_MS
+}
+/** A watch opened at `since` for the start at `startedAt`. */
+export const openWatch = (since: number, startedAt: string | null): ChannelWatch => ({ since, startedAt, stage: 'waiting', answered: false })
 
 /** Whether the screen is Claude Code idle at its own input box, the one screen a reconnect is typed into (step 3d's
  *  discipline): no question waiting, and the input marker on an otherwise empty line. */
@@ -566,7 +622,7 @@ const readStateFile = (dir: string): LaunchState => {
   if (!j) return { ...FRESH_STATE }
   const iso = (v: unknown) => (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null)
   const step = j.backoffStep === 1 || j.backoffStep === 2 ? j.backoffStep : 0
-  return { stopped: j.stopped === true, ...(j.stopped === true && (j.stoppedReason === 'agent-removed' || j.stoppedReason === 'home-released') ? { stoppedReason: j.stoppedReason } : {}), ...(typeof j.heldBy === 'string' && j.heldBy ? { heldBy: j.heldBy.slice(0, 80) } : {}), ...(j.homeSync === 'off' ? { homeSync: 'off' as const } : {}), lastStartAt: iso(j.lastStartAt), lastEndAt: iso(j.lastEndAt), backoffStep: step, backoffUntil: iso(j.backoffUntil), ...(typeof j.handle === 'string' && HANDLE.test(j.handle) ? { handle: j.handle } : {}), ...(j.routeGithub === true ? { routeGithub: true as const } : {}) }
+  return { stopped: j.stopped === true, ...(j.stopped === true && (j.stoppedReason === 'agent-removed' || j.stoppedReason === 'home-released') ? { stoppedReason: j.stoppedReason } : {}), ...(typeof j.heldBy === 'string' && j.heldBy ? { heldBy: j.heldBy.slice(0, 80) } : {}), ...(j.homeSync === 'off' ? { homeSync: 'off' as const } : {}), lastStartAt: iso(j.lastStartAt), lastEndAt: iso(j.lastEndAt), backoffStep: step, backoffUntil: iso(j.backoffUntil), ...(typeof j.handle === 'string' && HANDLE.test(j.handle) ? { handle: j.handle } : {}), ...(j.routeGithub === true ? { routeGithub: true as const } : {}), ...(typeof j.restartId === 'string' && /^[\w-]{1,80}$/.test(j.restartId) ? { restartId: j.restartId } : {}) }
 }
 const writeStateFile = (dir: string, st: LaunchState) => writeWhole(join(dir, STATE_FILE), `${JSON.stringify(st, null, 2)}\n`, 0o600)
 /** The session's `activity.state` (the plugin writes it; the launcher only reads it, for `status`). */
@@ -839,7 +895,7 @@ export const foldersOf = (cwd: string, userHome: string): string[] => {
  *  to `windowMs` (0: one look), presses what `answerFor` says, and stops once the development-channels question is
  *  answered (Claude Code's last) or the session is gone. A screen waiting on a question it doesn't know is logged once
  *  per session (`prompt-waiting`, `said.waiting`), never answered. */
-async function answerPrompts(deps: LaunchDeps, config: LaunchConfig, name: string, event: (tag: LaunchEvent, fields?: Record<string, string>) => void, windowMs: number, now: () => number, sleep: (ms: number) => Promise<void>, said: Asked): Promise<void> {
+async function answerPrompts(deps: LaunchDeps, config: LaunchConfig, name: string, event: (tag: LaunchEvent, fields?: Record<string, string>) => void, windowMs: number, now: () => number, sleep: (ms: number) => Promise<void>, said: Asked, each?: (screen: string) => Promise<void>): Promise<void> {
   const target = `=${name}:`
   const folders = foldersOf(config.cwd, deps.userHome)
   const end = now() + windowMs
@@ -862,6 +918,8 @@ async function answerPrompts(deps: LaunchDeps, config: LaunchConfig, name: strin
       event('launch.session.prompt-waiting', { reason: 'unknown' })
       said.waiting = true
     }
+    // Step 6's look, on this poll's capture (plan 0.3.1, P73-1): the watch keeps its deadlines while this holds the tick.
+    if (each && cap.code === 0) await each(cap.stdout)
     if (looks <= 0 || now() >= end || keys >= PROMPT_MAX_KEYS) return
     await sleep(PROMPT_POLL_MS)
   }
@@ -895,7 +953,7 @@ export function anotherLive(sessions: unknown, own: { lastStartAt: string | null
   const ended = own.lastEndAt ? Date.parse(own.lastEndAt) : NaN
   const recent = Number.isFinite(started) && Number.isFinite(ended) && started <= ended && now - ended <= OWN_END_GRACE_MS
   return sessions.some((x) => {
-    const since = Date.parse(String((x as { since?: unknown } | null)?.since ?? ''))
+    const since = sinceOf(x)
     return !(recent && Number.isFinite(since) && since >= started && since <= ended)
   })
 }
@@ -961,7 +1019,8 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
     let sinceMe = HANDLE_POLL_TICKS // ticks with the session up since the last poll: the first tick polls (0.2.26)
     let refusedUp = false // a generic 401 while the session is up, logged once until a poll answers (AC-40 b)
     // This start's channel watch (0.2.27 step 6); a session adopted at the daemon's start is watched from then.
-    let watch: ChannelWatch | null = wasUp ? { since: now(), stage: 'waiting' } : null
+    let watch: ChannelWatch | null = wasUp ? openWatch(now(), readStateFile(dir).lastStartAt) : null
+    let meAt = -Infinity // step 6's last /agent/me read: at most one per CHANNEL_LOOK_MS (N73-4)
 
     // The mark is `stop`'s and `start`'s to write, never the daemon's (design § 3.3). A tick holds the state it read
     // at its top across awaits (tmux, cmdr.mc, a spawn's five seconds), and wrote that whole object back: a `launch
@@ -976,10 +1035,58 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
       const { routeGithub: _, ...rest } = st
       writeStateFile(dir, on ? { ...rest, routeGithub: true } : rest)
     }
+    // `restartId` is the file's too: written by `launch restart` and by step 7, cleared by step 6's verdict, never
+    // brought back by a state this tick read before either.
     const save = (st: LaunchState): LaunchState => {
-      const merged = { ...st, stopped: readStateFile(dir).stopped }
+      const file = readStateFile(dir)
+      const { restartId: _held, ...rest } = st
+      const merged = { ...rest, stopped: file.stopped, ...(file.restartId ? { restartId: file.restartId } : {}) }
       writeStateFile(dir, merged)
       return merged
+    }
+
+    // Step 6's verdict (0.2.37 R4): said, and the restart this start carries out (`restartId`) closed by it, once:
+    // cleared before it is posted, so a post that fails leaves it `started` (cmdr.mc reads that as `no-verdict`).
+    const verdictOf = async (v: ChannelVerdict) => {
+      if (v !== 'live') event('launch.session.channel-missing', { reason: v })
+      const { restartId, ...rest } = readStateFile(dir)
+      if (!restartId) return
+      writeStateFile(dir, rest)
+      await client.actionDone(restartId, v === 'live' ? 'done' : 'failed', v === 'live' ? undefined : `channel-missing reason=${v}`).catch(() => undefined)
+    }
+    // Step 6's one look (0.2.39; plan 0.3.1, P73-1): from the main tick, and from the prompt watch on each poll with
+    // that poll's screen, so the deadlines hold whatever holds the tick. `/agent/me` at most once per CHANNEL_LOOK_MS, and
+    // always on the look that gives the verdict (F-788-1): one more read per start at most.
+    const channelLook = async (screen?: string) => {
+      const w = watch
+      if (!w || w.stage === 'done' || now() - w.since < CHANNEL_READY_MS) return
+      let me: ChannelMe = 'unread'
+      if (now() - meAt >= CHANNEL_LOOK_MS || verdictDue(w, now())) {
+        meAt = now()
+        try {
+          const r = (await retrying(deps, () => client.me())) as unknown as MeSessions
+          rememberRoute(r)
+          me = liveSince(r.sessions, w.startedAt) ? 'live' : 'absent'
+        } catch {
+          me = 'unasked' // one unanswered look leaves the watch open for the next (R3)
+        }
+      }
+      let idle = false
+      if (me === 'absent' && w.stage === 'waiting') {
+        if (screen === undefined) {
+          const cap = await deps.run([...tmuxOn(config.tmux), 'capture-pane', '-p', '-t', `=${name}:`], TMUX_TIMEOUT_MS)
+          screen = cap.code === 0 ? cap.stdout : ''
+        }
+        idle = idleAtInput(screen)
+      }
+      const step = channelStep(w, me, idle, now())
+      watch = step.watch
+      if (step.act === 'reconnect') {
+        // Only into the screen it knows (idle at its input box); any other, the watch is unmoved and looks again.
+        await deps.run([...tmuxOn(config.tmux), 'send-keys', '-t', `=${name}:`, '-l', RECONNECT_KEYS], TMUX_TIMEOUT_MS)
+        await deps.run([...tmuxOn(config.tmux), 'send-keys', '-t', `=${name}:`, 'Enter'], TMUX_TIMEOUT_MS)
+        event('launch.session.channel-reconnect')
+      } else if (step.act === 'verdict') await verdictOf(step.verdict!)
     }
 
     // Restarts asked for in cmdr.app (0.2.27 § 3.3 step 7, § 3.5): collected every tick, whatever the session's state.
@@ -1035,8 +1142,20 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
           wasUp = false
           endedForRestart = true
         }
+        watch = null // this start's watch is the next one's
         event('launch.restart', { source: 'app' })
-        await close('done')
+        // Carried out: `started`, closed by step 6's verdict on the start this tick makes (0.2.37 step 7). A 400 is a
+        // cmdr.mc from before `started` (G-1, 0.2.38): `done` at once, as before, or it would hand it back every tick.
+        // A 404 (closed already) or no answer: nothing more, as before.
+        try {
+          await client.actionDone(a.id, 'started')
+          writeStateFile(dir, { ...readStateFile(dir), restartId: a.id })
+        } catch (e) {
+          if (statusOf(e) === 400) {
+            event('launch.restart.verdict-unsupported')
+            await close('done')
+          }
+        }
       }
     }
 
@@ -1108,7 +1227,7 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
       // A session up but not yet heard from since it started (one adopted at a daemon start, or a question that came
       // late) gets one look per tick.
       if (up && !st.stopped && !heardSince(home, st.lastStartAt)) {
-        await answerPrompts(deps, config, name, event, 0, now, sleep, asked)
+        await answerPrompts(deps, config, name, event, 0, now, sleep, asked, channelLook)
         sayUnheard(st.lastStartAt)
       }
       // The session up: /agent/me on the first tick and every HANDLE_POLL_TICKS-th after (design 0.2.26 § 3.3 step 1),
@@ -1156,33 +1275,9 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
           }
         }
       }
-      // The channel must come up (0.2.27 step 6): asked only while a watch is open and its 30 s have passed.
-      if (up && !st.stopped && watch && watch.stage !== 'done' && now() - watch.since >= CHANNEL_READY_MS) {
-        let live: boolean | null = null
-        try {
-          const me = (await retrying(deps, () => client.me())) as unknown as MeSessions
-          rememberRoute(me)
-          live = Array.isArray(me.sessions) && me.sessions.length > 0
-        } catch {
-          live = null
-        }
-        // Unanswered (unreachable or refused): the other arms say so, and the watch closes unsaid rather than ask
-        // every tick; the channel can't be judged while cmdr.mc can't be asked.
-        if (live === null) {
-          watch = { ...watch, stage: 'done' }
-          return
-        }
-        const step = channelStep(watch, live, now())
-        if (step.act === 'reconnect') {
-          const cap = await deps.run([...tmuxOn(config.tmux), 'capture-pane', '-p', '-t', `=${name}:`], TMUX_TIMEOUT_MS)
-          // Only into the screen it knows; any other, it looks again next tick, the watch unmoved.
-          if (cap.code !== 0 || !idleAtInput(cap.stdout)) return
-          await deps.run([...tmuxOn(config.tmux), 'send-keys', '-t', `=${name}:`, '-l', RECONNECT_KEYS], TMUX_TIMEOUT_MS)
-          await deps.run([...tmuxOn(config.tmux), 'send-keys', '-t', `=${name}:`, 'Enter'], TMUX_TIMEOUT_MS)
-          event('launch.session.channel-reconnect')
-        } else if (step.act === 'missing') event('launch.session.channel-missing')
-        watch = step.watch
-      }
+      // The channel must come up (0.2.27 step 6; 0.2.39): looked at while a watch is open, its verdict due by
+      // RESTART_VERDICT_MS from the start.
+      if (up && !st.stopped) await channelLook()
       let authorized = true
       let otherLive = false
       if (!up && !st.stopped) {
@@ -1283,11 +1378,12 @@ async function daemon(o: Opts, deps: LaunchDeps): Promise<number> {
       }
       st = save(st)
       wasUp = true
-      watch = { since: now(), stage: 'waiting' }
+      watch = openWatch(Date.parse(st.lastStartAt!), st.lastStartAt)
+      meAt = -Infinity
       event('launch.session.started')
       Object.assign(asked, freshAsked())
       if (!st.stopped) {
-        await answerPrompts(deps, config, name, event, PROMPT_WATCH_MS, now, sleep, asked)
+        await answerPrompts(deps, config, name, event, PROMPT_WATCH_MS, now, sleep, asked, channelLook)
         if (await hasSession(deps, config.tmux, name)) sayUnheard(st.lastStartAt)
       }
       // The stop came while the session was still coming up, so stop's own kill found nothing to end: end it here.
@@ -1406,14 +1502,16 @@ async function stop(o: Opts, deps: LaunchDeps) {
 export const RESTART_SOURCES = ['cli', 'desktop', 'app'] as const
 /** `POST /agent/restarts` (LOCAL-AGENTS-56 AC-5): a restart this machine does on its own, said to cmdr.mc. `app` is
  *  cmdr.mc's own queued restart, already known there: nothing to say. Never throws. */
-async function reportRestart(home: string, config: LaunchConfig, source: (typeof RESTART_SOURCES)[number], deps: LaunchDeps): Promise<void> {
-  if (source === 'app') return
+async function reportRestart(home: string, config: LaunchConfig, source: (typeof RESTART_SOURCES)[number], deps: LaunchDeps): Promise<string | null> {
+  if (source === 'app') return null
   try {
     const key = readText(join(home, LAUNCHER, KEY_FILE))?.trim()
-    if (!key) return
-    await McClient.create({ apiUrl: config.apiUrl, key, timeoutMs: CLI_TIMEOUT_MS, fetch: deps.fetch }).restarting(source)
+    if (!key) return null
+    const r = await McClient.create({ apiUrl: config.apiUrl, key, timeoutMs: CLI_TIMEOUT_MS, fetch: deps.fetch }).restarting(source)
+    return typeof r?.id === 'string' ? r.id : null
   } catch {
     // An older cmdr.mc, or unreachable: the restart goes ahead, the agent reads offline meanwhile as before.
+    return null
   }
 }
 async function restart(o: Opts, deps: LaunchDeps) {
@@ -1430,7 +1528,10 @@ async function restart(o: Opts, deps: LaunchDeps) {
   const before = liveHolder(home, deps)
   // cmdr.mc is told first (LOCAL-AGENTS-56 AC-5), so the agent reads Restarting… and Doc's card says so, not "not
   // connected". Best effort: an older cmdr.mc (404) or none reachable never holds the restart up.
-  await reportRestart(home, config!, source as 'desktop' | 'cli' | 'app', deps)
+  // Its id is the restart the next start's step 6 closes (0.2.37 step 7, AC-59): kept in state.json before the unit
+  // restarts, so the new daemon finds it.
+  const restartId = await reportRestart(home, config!, source as 'desktop' | 'cli' | 'app', deps)
+  if (restartId) writeStateFile(dir, { ...readStateFile(dir), restartId })
   const cmd = deps.platform === 'darwin' ? ['launchctl', 'kickstart', '-k', `gui/${deps.uid}/${unit!.label}`] : ['systemctl', '--user', 'restart', `${unit!.label}.service`]
   const p = await deps.run(cmd, SERVICE_TIMEOUT_MS)
   if (p.code !== 0) refuse('service-failed', firstLine(p))
